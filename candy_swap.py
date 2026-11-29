@@ -1,7 +1,9 @@
 """Candy Swap -- swap neighbouring candies to line up three or more of a kind.
 
-Matched candies pop, the ones above fall into the gaps, and new candies drop
-in from the top. Bigger matches make special candies:
+Matched candies pop and the ones above fall into the gaps. New candies only
+drop in to refill a row or column once it is completely empty. The board starts full,
+and the goal is to pop a number of candies: 30 on level 1, six more each level.
+Bigger matches make special candies:
 
   4 in a line      striped candy: clears its whole row or column
   2 x 2 square     fish: swims off and eats 3 random candies
@@ -9,11 +11,21 @@ in from the top. Bigger matches make special candies:
   5 in a line      colour bomb: swap it with a candy to clear all of that colour
 
 Swap two specials together for a bigger blast. A chain reaction scores a
-growing combo bonus. You have a limited number of moves to get the best score.
+growing combo bonus.
+
+Every level is a new board, made by working backwards from an empty one. The
+last move is a colour bomb swapped into its colour; before that, the level
+maker adds three matching candies at a time (sometimes two sets) and swaps two
+to hide the match, until the board is full. So every board can be cleared.
+For the moves, the computer plays the board a few times, always taking the
+swap that pops the most; you get the middle number of moves it needed to reach
+the goal, plus two spare, and never fewer than 10. If no swap works, the
+candies left are shuffled, and if they can't match at all, a few new ones drop
+in: just enough to make every colour a multiple of three again.
 
 Controls: click a candy and then a neighbour (or drag it) to swap them.
           Keyboard: arrows move the cursor, Space picks up a candy, then an
-          arrow swaps it. H hint, R new game, Esc quit.
+          arrow swaps it. H hint, R retry the level, N new board, Esc quit.
 """
 import math
 import random
@@ -27,7 +39,14 @@ FPS = 60
 SIZE = 8            # cells along each side
 KINDS = 6           # different candies
 COLOR_BOMB = KINDS  # the colour bomb is a candy of its own that never matches
-MOVES = 30
+EXTRA_MOVES = 2     # spare moves on top of what the computer player needed
+TRIES = 5           # times the computer plays a new board to set its moves
+MIN_MOVES = 10      # no level gets fewer moves than this
+AUTO_NEXT = 2.0     # seconds on the "Sweet!" card before the next level starts
+PARTY_POP = 0.025   # seconds between candies popping when a level is done
+VANISH_TIME = 0.28  # how long a celebrating candy takes to swell and pop
+FIRST_GOAL, GOAL_STEP = 30, 6   # candies to pop on level 1, and how many more each level
+BADGE_W = 132
 POINTS = 10         # per candy popped, times the combo
 
 SWAP_TIME = 0.16
@@ -152,38 +171,31 @@ def swapped(grid, a, b):
 def power_swap(grid, special, a, b):
     """True when a swap sets off specials without needing a match."""
     (ax, ay), (bx, by) = a, b
+    if grid[ay][ax] is None or grid[by][bx] is None:
+        return False
     return (COLOR_BOMB in (grid[ay][ax], grid[by][bx])
             or bool(special[ay][ax] and special[by][bx]))
 
 
-def find_move(grid, special=None):
-    """A swap that does something, or None if the board is stuck."""
-    special = special or [[None] * SIZE for _ in range(SIZE)]
-    moves = [((x, y), (x + dx, y + dy)) for y in range(SIZE) for x in range(SIZE)
+ALL_SWAPS = [((x, y), (x + dx, y + dy)) for y in range(SIZE) for x in range(SIZE)
              for dx, dy in ((1, 0), (0, 1)) if x + dx < SIZE and y + dy < SIZE]
-    random.shuffle(moves)
-    for a, b in moves:
-        if power_swap(grid, special, a, b) or has_match(swapped(grid, a, b)):
-            return a, b
-    return None
 
 
-def new_board():
-    """A random board with no matches already on it, but at least one to make."""
-    while True:
-        grid = [[None] * SIZE for _ in range(SIZE)]
-        for y in range(SIZE):
-            for x in range(SIZE):
-                banned = set()
-                if x >= 2 and grid[y][x - 1] == grid[y][x - 2]:
-                    banned.add(grid[y][x - 1])
-                if y >= 2 and grid[y - 1][x] == grid[y - 2][x]:
-                    banned.add(grid[y - 1][x])
-                if x >= 1 and y >= 1 and grid[y - 1][x - 1] == grid[y - 1][x] == grid[y][x - 1]:
-                    banned.add(grid[y][x - 1])   # would finish a 2 x 2 square
-                grid[y][x] = random.choice([k for k in range(KINDS) if k not in banned])
-        if find_move(grid):
-            return grid
+def can_swap(grid, special, a, b):
+    """True when swapping two candies does something (an empty cell can't be swapped)."""
+    (ax, ay), (bx, by) = a, b
+    if grid[ay][ax] is None or grid[by][bx] is None:
+        return False
+    return power_swap(grid, special, a, b) or has_match(swapped(grid, a, b))
+
+
+def find_move(grid, special):
+    """A swap that does something, or None if the board is stuck."""
+    return next((m for m in ALL_SWAPS if can_swap(grid, special, *m)), None)
+
+
+def empty_specials():
+    return [[None] * SIZE for _ in range(SIZE)]
 
 
 def square(center, radius):
@@ -194,6 +206,462 @@ def square(center, radius):
 
 def color_of(kind):
     return COLORS[kind] if kind is not None and kind < KINDS else WHITE
+
+
+# ── Rules ───────────────────────────────────────────────────────────────────
+class Match3:
+    """The board and its rules, with no window.
+
+    The game on screen is one of these, and the level maker checks its boards
+    with others. Everything random that changes the board (where fish swim)
+    uses self.rng, so the same board and swaps always play out the same.
+    """
+
+    def __init__(self, grid, moves, seed=0, refill=True):
+        self.rng = random.Random(seed)
+        self.refill = refill    # the level maker plays without refills
+        self.grid = [row[:] for row in grid]                  # kind, or None for empty
+        self.special = empty_specials()                       # None / row / col / bomb / fish
+        self.fall = [[0.0] * SIZE for _ in range(SIZE)]       # cells above its place
+        self.speed = [[0.0] * SIZE for _ in range(SIZE)]
+        self.score = 0
+        self.removed = 0        # candies popped so far
+        self.moves = moves
+        self.combo = 0
+        self.popping = set()
+        self.creations = []     # (cell, kind, special) made by the matches popping now
+        self.phase, self.timer = "idle", 0.0
+        self.clear_effects()
+
+    def clear_effects(self):
+        self.particles = []     # [x, y, vx, vy, age, color, spin]
+        self.rings = []         # [x, y, age, color] bursts where candies pop
+        self.beams = []         # [index, horizontal, age, color] striped candies firing
+        self.blasts = []        # [x, y, radius, age, color] bombs going off
+        self.bolts = []         # [start, end, age] colour bomb lightning
+        self.swims = []         # [start, end, age, kind] fish on their way to a target
+        self.popups = []        # [text, x, y, age]
+        self.vanish = []        # [kind, power, x, y, age] candies popping in the celebration
+        self.confetti = []      # [x, y, vy, sway, spin, spin speed, color]
+
+    def begin_move(self, a, b):
+        """Swaps two candies and pops what that sets off. False if nothing happens
+        (the candies are left swapped, for the game to slide them back)."""
+        self.grid = swapped(self.grid, a, b)
+        self.special = swapped(self.special, a, b)
+        if power_swap(self.grid, self.special, a, b):
+            self.moves -= 1
+            self.combo = 0
+            self.start_pop(*self.power_up(a, b), moved=(a, b))
+        elif has_match(self.grid):
+            self.moves -= 1
+            self.combo = 0
+            self.start_pop(moved=(a, b))
+        else:
+            return False
+        return True
+
+    def shuffle(self):
+        """Mixes up the candies left, in the same places, until there is a move to
+        make again. False if no mix of them can ever match."""
+        cells = [(x, y) for y in range(SIZE) for x in range(SIZE) if self.grid[y][x] is not None]
+        items = [(self.grid[y][x], self.special[y][x]) for x, y in cells]
+        for _ in range(500):
+            self.rng.shuffle(items)
+            for (x, y), (kind, power) in zip(cells, items):
+                self.grid[y][x], self.special[y][x] = kind, power
+            if not has_match(self.grid) and find_move(self.grid, self.special):
+                return True
+        return False
+
+    def top_up(self):
+        """Drops in just enough new candies to bring every colour up to a multiple of
+        three, so the board can still be cleared, then shuffles. Used when the
+        candies left can't make a match in any order. Returns the new cells."""
+        added = []
+        for _ in range(10):
+            counts = [0] * KINDS
+            for row in self.grid:
+                for kind in row:
+                    if kind is not None and kind < KINDS:
+                        counts[kind] += 1
+            new = [k for k in range(KINDS) for _ in range(-counts[k] % 3)]
+            if not new:   # the colours add up, but the candies are in the wrong places
+                new = [self.rng.randrange(KINDS)] * 3
+            for kind in new[:SIZE * SIZE - self.left()]:
+                heights = [sum(self.grid[y][x] is not None for y in range(SIZE)) for x in range(SIZE)]
+                low = min(heights)
+                x = self.rng.choice([x for x in range(SIZE) if heights[x] == low])
+                y = SIZE - 1 - low
+                self.grid[y][x], self.special[y][x] = kind, None
+                added.append((x, y))
+            if self.shuffle():
+                break
+        return added
+
+    def left(self):
+        """How many candies are still on the board."""
+        return sum(kind is not None for row in self.grid for kind in row)
+
+    def play(self, a, b):
+        """A whole move at once, chain reactions and all, without animation."""
+        if not self.begin_move(a, b):
+            self.grid = swapped(self.grid, a, b)
+            self.special = swapped(self.special, a, b)
+            return False
+        while True:
+            self.drop()
+            if not has_match(self.grid):
+                break
+            self.start_pop()
+        self.unstick()
+        self.clear_effects()
+        return True
+
+    def unstick(self):
+        """Once a move has settled: if no swap works, shuffle, and if the candies
+        left can't match at all, drop in a few more. Returns what happened."""
+        if self.left() == 0 or self.moves == 0 or find_move(self.grid, self.special):
+            return None
+        if self.shuffle():
+            return "shuffled"
+        for x, y in self.top_up():
+            self.fall[y][x], self.speed[y][x] = y + 1.0, 0.0
+        return "topped up"
+
+    def center(self, cell):
+        return BOARD_X + (cell[0] + 0.5) * CELL, BOARD_Y + (cell[1] + 0.5) * CELL
+
+    def add_popup(self, text, cell, delay=0.0):
+        x, y = self.center(cell)
+        self.popups.append([text, x, y - CELL * 0.8, -delay])
+
+    def power_up(self, a, b):
+        """What swapping a colour bomb, or two specials, sets off. Returns (cells, used)."""
+        (ax, ay), (bx, by) = a, b
+        if COLOR_BOMB in (self.grid[ay][ax], self.grid[by][bx]):
+            bomb, other = (a, b) if self.grid[ay][ax] == COLOR_BOMB else (b, a)
+            kind, power = self.grid[other[1]][other[0]], self.special[other[1]][other[0]]
+            if kind == COLOR_BOMB:   # two colour bombs: clear the lot
+                self.add_popup("Sweet storm!", b)
+                self.blasts.append([*self.center(b), SIZE, 0.0, WHITE])
+                return [(x, y) for x in range(SIZE) for y in range(SIZE)], {a, b}
+            targets = [(x, y) for x in range(SIZE) for y in range(SIZE) if self.grid[y][x] == kind]
+            for x, y in targets:
+                self.bolts.append([self.center(bomb), self.center((x, y)), 0.0])
+                if power in ("row", "col"):  # every candy of that colour turns striped and fires
+                    self.special[y][x] = self.rng.choice(("row", "col"))
+                elif power in ("bomb", "fish"):
+                    self.special[y][x] = power
+            self.add_popup("Colour bomb!", bomb)
+            return targets + [bomb], {bomb}
+
+        pair = {self.special[ay][ax], self.special[by][bx]}
+        if "fish" in pair:
+            other = (pair - {"fish"}).pop() if len(pair) > 1 else "fish"
+            kind = self.grid[by][bx] if self.special[by][bx] == "fish" else self.grid[ay][ax]
+            if other == "fish":   # two fish: six targets
+                self.add_popup("School of fish!", b)
+                return self.send_fish(b, 6, {a, b}, kind) + [a, b], {a, b}
+            # The fish carries the other special to a random spot, where it goes off
+            targets = self.send_fish(b, 1, {a, b}, kind)
+            for x, y in targets:
+                self.special[y][x] = self.rng.choice(("row", "col")) if other in ("row", "col") else other
+            self.add_popup("Special delivery!", b)
+            return targets + [a, b], {a, b}
+        if pair == {"bomb"}:
+            cells = square(b, 2)
+            self.blasts.append([*self.center(b), 2.5, 0.0, color_of(self.grid[by][bx])])
+            self.add_popup("Mega blast!", b)
+        elif "bomb" in pair:     # striped + bomb: three rows and three columns
+            cells = []
+            for d in (-1, 0, 1):
+                cells += self.line(by + d, True) + self.line(bx + d, False)
+            self.add_popup("Big cross!", b)
+        else:                    # two striped: a row and a column
+            cells = self.line(by, True) + self.line(bx, False)
+            self.add_popup("Cross!", b)
+        return cells + [a, b], {a, b}
+
+    def line(self, index, horizontal):
+        """A whole row or column, with a beam across it."""
+        if not 0 <= index < SIZE:
+            return []
+        color = WHITE
+        self.beams.append([index, horizontal, 0.0, color])
+        return [(i, index) if horizontal else (index, i) for i in range(SIZE)]
+
+    def send_fish(self, start, count, avoid, kind):
+        """Picks random candies for fish to eat, and starts them swimming there."""
+        options = [(x, y) for y in range(SIZE) for x in range(SIZE)
+                   if (x, y) not in avoid and self.grid[y][x] is not None]
+        targets = self.rng.sample(options, min(count, len(options)))
+        for target in targets:
+            self.swims.append([self.center(start), self.center(target), 0.0, kind])
+        return targets
+
+    def fire(self, cell, power, avoid=()):
+        """The cells a special candy clears when it goes off."""
+        x, y = cell
+        if power == "fish":
+            return self.send_fish(cell, 3, set(avoid) | {cell}, self.grid[y][x])
+        if power == "row":
+            return self.line(y, True)
+        if power == "col":
+            return self.line(x, False)
+        if power == "bomb":
+            self.blasts.append([*self.center(cell), 1.5, 0.0, color_of(self.grid[y][x])])
+            return square(cell, 1)
+        # A colour bomb caught in a blast takes out the most common candy
+        counts = {}
+        for row in self.grid:
+            for kind in row:
+                if kind is not None and kind < KINDS:
+                    counts[kind] = counts.get(kind, 0) + 1
+        if not counts:
+            return []
+        kind = max(counts, key=counts.get)
+        targets = [(i, j) for i in range(SIZE) for j in range(SIZE) if self.grid[j][i] == kind]
+        for target in targets:
+            self.bolts.append([self.center(cell), self.center(target), 0.0])
+        return targets
+
+    def start_pop(self, extra=(), used=(), moved=()):
+        """Pops every match, sets off any specials caught up in it, and plans new specials."""
+        seeds = set(extra)
+        self.creations = []
+        for cells, runs in find_groups(self.grid):
+            seeds |= cells
+            power = special_for(runs)
+            if power is None:
+                continue
+            spot = next((c for c in reversed(moved) if c in cells), None)
+            if spot is None and power == "bomb":   # where the lines cross
+                lines = [set(run[0]) for run in runs if run[1] != "square"]
+                spot = next(c for c in cells if sum(c in line for line in lines) > 1)
+            if spot is None and power == "fish":
+                spot = next(run[0][0] for run in runs if run[1] == "square")
+            if spot is None:
+                longest = max(runs, key=lambda run: len(run[0]))[0]
+                spot = longest[len(longest) // 2]
+            kind = COLOR_BOMB if power == "color" else self.grid[spot[1]][spot[0]]
+            self.creations.append((spot, kind, power))
+            self.add_popup({"row": "Striped!", "col": "Striped!", "bomb": "Bomb!", "fish": "Fish!",
+                            "color": "Colour bomb!"}[power], spot, 0.45)
+
+        # Clear everything, letting specials set each other off
+        used, cleared, queue = set(used), set(), list(seeds)
+        while queue:
+            cell = queue.pop()
+            if cell in cleared:
+                continue
+            cleared.add(cell)
+            power = self.special[cell[1]][cell[0]]
+            if self.grid[cell[1]][cell[0]] == COLOR_BOMB:
+                power = "color"
+            if power and cell not in used:
+                used.add(cell)
+                queue.extend(self.fire(cell, power, cleared | set(queue)))
+        made = {spot for spot, _, _ in self.creations}
+        self.popping = {c for c in cleared - made if self.grid[c[1]][c[0]] is not None}
+
+        self.combo += 1
+        gained = (len(self.popping) + 3 * len(self.creations)) * POINTS * self.combo
+        self.score += gained
+        if self.popping:
+            cx = sum(x for x, _ in self.popping) / len(self.popping)
+            cy = sum(y for _, y in self.popping) / len(self.popping)
+            px, py = self.center((cx, cy))
+            label = f"+{gained}" + (f"  x{self.combo}" if self.combo > 1 else "")
+            self.popups.append([label, px, py, 0.0])
+        self.burst()
+        self.phase, self.timer = "pop", 0.0
+
+    def burst(self):
+        """Sparkles where candies pop; only the game on screen draws them."""
+
+
+    def drop(self):
+        """Clears popped candies, places new specials and lets the rest fall.
+        Every row or column left completely empty is refilled with new candies
+        from the top."""
+        self.removed += len(self.popping)
+        for x, y in self.popping:
+            self.grid[y][x] = None
+            self.special[y][x] = None
+        for (x, y), kind, power in self.creations:
+            self.grid[y][x] = kind
+            self.special[y][x] = power
+        self.popping = set()
+        self.creations = []
+        for x in range(SIZE):
+            rows = [y for y in range(SIZE) if self.grid[y][x] is not None]
+            column = [(self.grid[y][x], self.special[y][x]) for y in rows]
+            missing = SIZE - len(column)
+            for y in range(SIZE):
+                self.speed[y][x] = 0.0
+                if y < missing:
+                    self.grid[y][x], self.special[y][x] = None, None
+                    self.fall[y][x] = 0.0
+                else:
+                    self.grid[y][x], self.special[y][x] = column[y - missing]
+                    self.fall[y][x] = y - rows[y - missing]
+        empty = 0   # empty rows at the top
+        while self.refill and empty < SIZE and all(k is None for k in self.grid[empty]):
+            empty += 1
+        for x in range(SIZE):
+            top = next((y for y in range(SIZE) if self.grid[y][x] is not None), SIZE)
+            # each column gets one new candy per empty row, falling in from above,
+            # and a column that is completely empty is filled right up
+            fill = SIZE if self.refill and top == SIZE else empty
+            for y in range(top - fill, top):
+                self.grid[y][x], self.special[y][x] = self.rng.randrange(KINDS), None
+                self.fall[y][x] = top
+        self.phase = "fall"
+
+
+# ── Level maker ─────────────────────────────────────────────────────────────
+def stacked(columns):
+    """A grid from columns of candies listed bottom first."""
+    grid = [[None] * SIZE for _ in range(SIZE)]
+    for x, column in enumerate(columns):
+        for i, kind in enumerate(column):
+            grid[SIZE - 1 - i][x] = kind
+    return grid
+
+
+def stacks_of(grid, tag=0):
+    """The board as columns, bottom first, of (tag, kind)."""
+    return [[(tag, grid[y][x]) for y in reversed(range(SIZE)) if grid[y][x] is not None]
+            for x in range(SIZE)]
+
+
+def count(grid):
+    return sum(kind is not None for row in grid for kind in row)
+
+
+def push_three(columns, tag, kind, rng, near=None):
+    """Pushes three matching candies, as (tag, kind), into the stacks: a row at the
+    same height in three stacks, or a column into one. Low stacks are picked more
+    often, so the board fills up evenly to the very top. False if nothing fits."""
+    places = []    # (weight, stacks, height)
+    for x in range(SIZE):
+        if near is not None and abs(x - near) > 2:
+            continue
+        if x <= SIZE - 3:
+            heights = [len(columns[x + i]) for i in range(3)]
+            if max(heights) < SIZE:
+                weight = (SIZE - max(heights)) ** 2
+                places += [(weight, (x, x + 1, x + 2), h) for h in range(min(heights) + 1)]
+        if len(columns[x]) + 3 <= SIZE:
+            weight = (SIZE - len(columns[x]) - 2) ** 2
+            places += [(weight, (x,), h) for h in range(len(columns[x]) + 1)]
+    if not places:
+        return False
+    _, xs, h = rng.choices(places, [p[0] for p in places])[0]
+    for x in xs:
+        columns[x][h:h] = [(tag, kind)] * (3 if len(xs) == 1 else 1)
+    return True
+
+
+def unplay(grid, rng):
+    """One move backwards: three matching candies (sometimes two sets of three) are
+    pushed into the stacks, then two candies swapped so nothing matches. Returns
+    (board before the move, swap) or None. The move is checked by playing it
+    forwards: it must give back `grid` exactly."""
+    stacks = stacks_of(grid)
+    room = SIZE * SIZE - count(grid)
+    for _ in range(400):
+        columns = [stack[:] for stack in stacks]
+        kinds = rng.sample(range(KINDS), 2)
+        if not push_three(columns, 1, kinds[0], rng):
+            return None
+        if room >= 6 and rng.random() < 0.35:
+            first = next(x for x, c in enumerate(columns) if any(t == 1 for t, _ in c))
+            if not push_three(columns, 2, kinds[1], rng, near=first):
+                continue
+        tokens = stacked(columns)
+        cells = {(cx, cy): token[0] for cy, row in enumerate(tokens)
+                 for cx, token in enumerate(row) if token}
+        if (SIZE * SIZE - len(cells)) % 3:
+            continue    # what's left must still fill with threes
+        matched = [[token[1] if token else None for token in row] for row in tokens]
+        a = rng.choice([cell for cell, tag in cells.items() if tag == 1])
+        dx, dy = rng.choice(((1, 0), (-1, 0), (0, 1), (0, -1)))
+        b = (a[0] + dx, a[1] + dy)
+        if cells.get(b) not in (0, 2) or matched[b[1]][b[0]] in (kinds[0], COLOR_BOMB):
+            continue
+        before = swapped(matched, a, b)
+        if has_match(before):
+            continue
+        board = Match3(before, 1, refill=False)
+        if board.play(a, b) and board.grid == grid and not any(map(any, board.special)):
+            return before, (a, b)
+    return None
+
+
+def finale(rng):
+    """The last move: a colour bomb swapped with a candy, clearing the bomb and
+    every candy of that colour. Three or six of them, so that with the bomb the
+    rest of the full board is a multiple of three. Returns (board, swap)."""
+    while True:
+        kind = rng.randrange(KINDS)
+        columns = [[] for _ in range(SIZE)]
+        for item in [kind] * rng.choice((3, 6)) + [COLOR_BOMB]:
+            rng.choice([c for c in columns if len(c) < 2]).append(item)
+        grid = stacked(columns)
+        cells = [(x, y) for y in range(SIZE) for x in range(SIZE)]
+        bomb = next(c for c in cells if grid[c[1]][c[0]] == COLOR_BOMB)
+        partners = [c for c in cells if grid[c[1]][c[0]] == kind
+                    and abs(c[0] - bomb[0]) + abs(c[1] - bomb[1]) == 1]
+        if has_match(grid) or not partners:
+            continue
+        move = (bomb, rng.choice(partners))
+        board = Match3(grid, 1, refill=False)
+        if board.play(*move) and board.left() == 0:
+            return grid, move
+
+
+def best_move(board, rng):
+    """The swap a sensible player would pick: the one that pops the most candies
+    right away, counting a new special candy as three. Like a person, it doesn't
+    plan ahead for chain reactions."""
+    best, best_value = None, -1
+    for a, b in ALL_SWAPS:
+        if not can_swap(board.grid, board.special, a, b):
+            continue
+        trial = Match3(board.grid, 1)
+        trial.special = [row[:] for row in board.special]
+        trial.begin_move(a, b)
+        value = len(trial.popping) + 3 * len(trial.creations) + rng.random()  # random tie-break
+        if value > best_value:
+            best, best_value = (a, b), value
+    return best
+
+
+def moves_needed(start, goal, seed):
+    """How many moves the sensible player takes to pop `goal` candies."""
+    board = Match3(start, 200, seed)
+    rng = random.Random(seed)
+    while board.removed < goal and board.left() and board.moves:
+        board.play(*best_move(board, rng))
+    return 200 - board.moves
+
+
+def make_level(rng):
+    """A full board that can be cleared, and the swaps that do it, each with the
+    board it is made on. Built backwards from the last move."""
+    while True:
+        grid, move = finale(rng)
+        steps = [(grid, move)]
+        while count(grid) < SIZE * SIZE:
+            step = unplay(grid, rng)
+            if step is None:
+                break
+            steps.append(step)
+            grid = step[0]
+        else:
+            return grid, steps[::-1]
 
 
 # ── Pictures ────────────────────────────────────────────────────────────────
@@ -354,7 +822,7 @@ def make_board():
 
 
 # ── Game ────────────────────────────────────────────────────────────────────
-class CandySwap:
+class CandySwap(Match3):
     def __init__(self):
         pygame.init()
         # allow_high_dpi gives a full-resolution surface on Retina screens
@@ -363,9 +831,9 @@ class CandySwap:
         set_scale(self.screen.get_width() / WIDTH)
         self.clock = pygame.time.Clock()
         self.build_art()
-        self.best = 0
         self.time = 0.0
-        self.new_game()
+        self.level = 1
+        self.new_level()
 
     def build_art(self):
         """Fonts and pre-drawn pictures, sized for the current screen scale."""
@@ -383,41 +851,41 @@ class CandySwap:
         self.backdrop = make_backdrop()
         self.board_art = make_board()
         self.title = outlined(self.title_font, "CANDY SWAP", GOLD_TOP, GOLD_BOTTOM, EDGE, 2)
+        self.done_label = outlined(self.big_font, "Level done!", GOLD_TOP, GOLD_BOTTOM, EDGE, 4)
         self.candies = load_candies(round(CELL - 2 * U))
         # The badge panel never changes, so draw it (with its shadow) just once
         m = round(20 * U)
-        self.badge = pygame.Surface((round(150 * U) + 2 * m, round(52 * U) + 2 * m), pygame.SRCALPHA)
-        slate_panel(self.badge, (m, m, round(150 * U), round(52 * U)), 16)
+        self.badge = pygame.Surface((round(BADGE_W * U) + 2 * m, round(52 * U) + 2 * m), pygame.SRCALPHA)
+        slate_panel(self.badge, (m, m, round(BADGE_W * U), round(52 * U)), 16)
 
     # ── Game state ──────────────────────────────────────────────────────────
-    def new_game(self):
-        self.grid = new_board()
-        self.special = [[None] * SIZE for _ in range(SIZE)]   # None / row / col / bomb / color
-        self.fall = [[0.0] * SIZE for _ in range(SIZE)]       # cells above its place
-        self.speed = [[0.0] * SIZE for _ in range(SIZE)]
-        self.score = 0
-        self.moves = MOVES
-        self.combo = 0
+    def new_level(self):
+        """A brand new board for the current level."""
+        self.seed = random.randrange(2 ** 32)
+        self.start, self.solution = make_level(random.Random(self.seed))
+        self.goal = FIRST_GOAL + GOAL_STEP * (self.level - 1)
+        # Just enough moves: the computer plays the board a few times, and you
+        # get the middle number of moves it needed, plus a couple spare
+        needed = sorted(moves_needed(self.start, self.goal, self.seed + run) for run in range(TRIES))
+        self.allowed = max(MIN_MOVES, needed[TRIES // 2] + EXTRA_MOVES)
+        self.restart()
+
+    def restart(self):
+        """The current level from the start."""
+        Match3.__init__(self, self.start, self.allowed, self.seed)
         self.selected = None
         self.cursor = (SIZE // 2, SIZE // 2)
         self.show_cursor = False
         self.drag_from = None
         self.hint = None
         self.swap = None        # (a, b, undo) while two candies trade places
-        self.popping = set()
-        self.creations = []     # (cell, kind, special) made by the matches popping now
-        self.phase, self.timer = "idle", 0.0   # idle / swap / pop / fall / over
-        self.particles = []     # [x, y, vx, vy, age, color, spin]
-        self.rings = []         # [x, y, age, color] bursts where candies pop
-        self.beams = []         # [index, horizontal, age, color] striped candies firing
-        self.blasts = []        # [x, y, radius, age, color] bombs going off
-        self.bolts = []         # [start, end, age] colour bomb lightning
-        self.swims = []         # [start, end, age, kind] fish on their way to a target
-        self.popups = []        # [text, x, y, age]
         self.message = None     # (text, seconds left)
+        # phase: idle / swap / pop / fall, then won or over
 
     def try_swap(self, a, b):
         if self.phase != "idle" or abs(a[0] - b[0]) + abs(a[1] - b[1]) != 1:
+            return
+        if self.grid[a[1]][a[0]] is None or self.grid[b[1]][b[0]] is None:
             return
         self.selected = None
         self.hint = None
@@ -433,190 +901,12 @@ class CandySwap:
         if undo:
             self.phase = "idle"
             return
-        if power_swap(self.grid, self.special, a, b):
-            self.moves -= 1
-            self.combo = 0
-            self.start_pop(*self.power_up(a, b), moved=(a, b))
-        elif has_match(self.grid):
-            self.moves -= 1
-            self.combo = 0
-            self.start_pop(moved=(a, b))
-        else:  # no match: slide back
+        # begin_move swaps them in the rules; undo ours so it isn't done twice
+        self.grid = swapped(self.grid, a, b)
+        self.special = swapped(self.special, a, b)
+        if not self.begin_move(a, b):  # no match: slide back
             self.swap = (a, b, True)
             self.phase, self.timer = "swap", 0.0
-
-    def power_up(self, a, b):
-        """What swapping a colour bomb, or two specials, sets off. Returns (cells, used)."""
-        (ax, ay), (bx, by) = a, b
-        if COLOR_BOMB in (self.grid[ay][ax], self.grid[by][bx]):
-            bomb, other = (a, b) if self.grid[ay][ax] == COLOR_BOMB else (b, a)
-            kind, power = self.grid[other[1]][other[0]], self.special[other[1]][other[0]]
-            if kind == COLOR_BOMB:   # two colour bombs: clear the lot
-                self.add_popup("Sweet storm!", b)
-                self.blasts.append([*self.center(b), SIZE, 0.0, WHITE])
-                return [(x, y) for x in range(SIZE) for y in range(SIZE)], {a, b}
-            targets = [(x, y) for x in range(SIZE) for y in range(SIZE) if self.grid[y][x] == kind]
-            for x, y in targets:
-                self.bolts.append([self.center(bomb), self.center((x, y)), 0.0])
-                if power in ("row", "col"):  # every candy of that colour turns striped and fires
-                    self.special[y][x] = random.choice(("row", "col"))
-                elif power in ("bomb", "fish"):
-                    self.special[y][x] = power
-            self.add_popup("Colour bomb!", bomb)
-            return targets + [bomb], {bomb}
-
-        pair = {self.special[ay][ax], self.special[by][bx]}
-        if "fish" in pair:
-            other = (pair - {"fish"}).pop() if len(pair) > 1 else "fish"
-            kind = self.grid[by][bx] if self.special[by][bx] == "fish" else self.grid[ay][ax]
-            if other == "fish":   # two fish: six targets
-                self.add_popup("School of fish!", b)
-                return self.send_fish(b, 6, {a, b}, kind) + [a, b], {a, b}
-            # The fish carries the other special to a random spot, where it goes off
-            targets = self.send_fish(b, 1, {a, b}, kind)
-            for x, y in targets:
-                self.special[y][x] = random.choice(("row", "col")) if other in ("row", "col") else other
-            self.add_popup("Special delivery!", b)
-            return targets + [a, b], {a, b}
-        if pair == {"bomb"}:
-            cells = square(b, 2)
-            self.blasts.append([*self.center(b), 2.5, 0.0, color_of(self.grid[by][bx])])
-            self.add_popup("Mega blast!", b)
-        elif "bomb" in pair:     # striped + bomb: three rows and three columns
-            cells = []
-            for d in (-1, 0, 1):
-                cells += self.line(by + d, True) + self.line(bx + d, False)
-            self.add_popup("Big cross!", b)
-        else:                    # two striped: a row and a column
-            cells = self.line(by, True) + self.line(bx, False)
-            self.add_popup("Cross!", b)
-        return cells + [a, b], {a, b}
-
-    def line(self, index, horizontal):
-        """A whole row or column, with a beam across it."""
-        if not 0 <= index < SIZE:
-            return []
-        color = WHITE
-        self.beams.append([index, horizontal, 0.0, color])
-        return [(i, index) if horizontal else (index, i) for i in range(SIZE)]
-
-    def send_fish(self, start, count, avoid, kind):
-        """Picks random candies for fish to eat, and starts them swimming there."""
-        options = [(x, y) for y in range(SIZE) for x in range(SIZE)
-                   if (x, y) not in avoid and self.grid[y][x] is not None]
-        targets = random.sample(options, min(count, len(options)))
-        for target in targets:
-            self.swims.append([self.center(start), self.center(target), 0.0, kind])
-        return targets
-
-    def fire(self, cell, power, avoid=()):
-        """The cells a special candy clears when it goes off."""
-        x, y = cell
-        if power == "fish":
-            return self.send_fish(cell, 3, set(avoid) | {cell}, self.grid[y][x])
-        if power == "row":
-            return self.line(y, True)
-        if power == "col":
-            return self.line(x, False)
-        if power == "bomb":
-            self.blasts.append([*self.center(cell), 1.5, 0.0, color_of(self.grid[y][x])])
-            return square(cell, 1)
-        # A colour bomb caught in a blast takes out the most common candy
-        counts = {}
-        for row in self.grid:
-            for kind in row:
-                if kind is not None and kind < KINDS:
-                    counts[kind] = counts.get(kind, 0) + 1
-        if not counts:
-            return []
-        kind = max(counts, key=counts.get)
-        targets = [(i, j) for i in range(SIZE) for j in range(SIZE) if self.grid[j][i] == kind]
-        for target in targets:
-            self.bolts.append([self.center(cell), self.center(target), 0.0])
-        return targets
-
-    def start_pop(self, extra=(), used=(), moved=()):
-        """Pops every match, sets off any specials caught up in it, and plans new specials."""
-        seeds = set(extra)
-        self.creations = []
-        for cells, runs in find_groups(self.grid):
-            seeds |= cells
-            power = special_for(runs)
-            if power is None:
-                continue
-            spot = next((c for c in reversed(moved) if c in cells), None)
-            if spot is None and power == "bomb":   # where the lines cross
-                lines = [set(run[0]) for run in runs if run[1] != "square"]
-                spot = next(c for c in cells if sum(c in line for line in lines) > 1)
-            if spot is None and power == "fish":
-                spot = next(run[0][0] for run in runs if run[1] == "square")
-            if spot is None:
-                longest = max(runs, key=lambda run: len(run[0]))[0]
-                spot = longest[len(longest) // 2]
-            kind = COLOR_BOMB if power == "color" else self.grid[spot[1]][spot[0]]
-            self.creations.append((spot, kind, power))
-            self.add_popup({"row": "Striped!", "col": "Striped!", "bomb": "Bomb!", "fish": "Fish!",
-                            "color": "Colour bomb!"}[power], spot, 0.45)
-
-        # Clear everything, letting specials set each other off
-        used, cleared, queue = set(used), set(), list(seeds)
-        while queue:
-            cell = queue.pop()
-            if cell in cleared:
-                continue
-            cleared.add(cell)
-            power = self.special[cell[1]][cell[0]]
-            if self.grid[cell[1]][cell[0]] == COLOR_BOMB:
-                power = "color"
-            if power and cell not in used:
-                used.add(cell)
-                queue.extend(self.fire(cell, power, cleared | set(queue)))
-        made = {spot for spot, _, _ in self.creations}
-        self.popping = {c for c in cleared - made if self.grid[c[1]][c[0]] is not None}
-
-        self.combo += 1
-        gained = (len(self.popping) + 3 * len(self.creations)) * POINTS * self.combo
-        self.score += gained
-        if self.popping:
-            cx = sum(x for x, _ in self.popping) / len(self.popping)
-            cy = sum(y for _, y in self.popping) / len(self.popping)
-            px, py = self.center((cx, cy))
-            label = f"+{gained}" + (f"  x{self.combo}" if self.combo > 1 else "")
-            self.popups.append([label, px, py, 0.0])
-        for x, y in self.popping:
-            ox, oy = self.center((x, y))
-            color = color_of(self.grid[y][x])
-            self.rings.append([ox, oy, 0.0, color])
-            for _ in range(6):
-                a, v = random.uniform(0, 2 * math.pi), random.uniform(80, 240) * U
-                self.particles.append([ox, oy, math.cos(a) * v, math.sin(a) * v, 0.0,
-                                       random.choice((color, mix(color, WHITE, 0.6))),
-                                       random.uniform(0, math.pi)])
-        self.phase, self.timer = "pop", 0.0
-
-    def drop(self):
-        """Clears popped candies, places new specials, lets the rest fall and fills from the top."""
-        for x, y in self.popping:
-            self.grid[y][x] = None
-            self.special[y][x] = None
-        for (x, y), kind, power in self.creations:
-            self.grid[y][x] = kind
-            self.special[y][x] = power
-        self.popping = set()
-        self.creations = []
-        for x in range(SIZE):
-            rows = [y for y in range(SIZE) if self.grid[y][x] is not None]
-            column = [(self.grid[y][x], self.special[y][x]) for y in rows]
-            missing = SIZE - len(column)
-            for y in range(SIZE):
-                self.speed[y][x] = 0.0
-                if y < missing:
-                    self.grid[y][x], self.special[y][x] = random.randrange(KINDS), None
-                    self.fall[y][x] = missing
-                else:
-                    self.grid[y][x], self.special[y][x] = column[y - missing]
-                    self.fall[y][x] = y - rows[y - missing]
-        self.phase = "fall"
 
     def settle(self):
         """Called once everything has landed: chain on, or hand back to the player."""
@@ -624,23 +914,67 @@ class CandySwap:
             self.start_pop()
             return
         self.phase = "idle"
-        if self.moves == 0:
+        if self.removed >= self.goal or self.left() == 0:
+            self.celebrate()
+        elif self.moves == 0:
             self.phase = "over"
-            self.new_best = self.score > self.best
-            self.best = max(self.best, self.score)
-        elif not find_move(self.grid, self.special):
-            self.grid = new_board()
-            self.special = [[None] * SIZE for _ in range(SIZE)]
-            self.message = ("No moves left - shuffled!", 1.6)
+        else:
+            happened = self.unstick()
+            if happened == "shuffled":
+                self.message = ("No moves left - shuffled!", 1.6)
+            elif happened == "topped up":   # no mix of these could match
+                self.message = ("Here are some more candies!", 1.6)
+                self.phase = "fall" if find_move(self.grid, self.special) else "over"
 
-    def add_popup(self, text, cell, delay=0.0):
-        x, y = self.center(cell)
-        self.popups.append([text, x, y - CELL * 0.8, -delay])
+    def burst(self):
+        for cell in self.popping:
+            self.sparkle(cell, color_of(self.grid[cell[1]][cell[0]]))
+
+    def sparkle(self, cell, color, count=6, speed=1.0):
+        ox, oy = self.center(cell)
+        self.rings.append([ox, oy, 0.0, color])
+        for _ in range(count):
+            a, v = random.uniform(0, 2 * math.pi), random.uniform(80, 240) * U * speed
+            self.particles.append([ox, oy, math.cos(a) * v, math.sin(a) * v, 0.0,
+                                   random.choice((color, mix(color, WHITE, 0.6))),
+                                   random.uniform(0, math.pi)])
+
+    # ── Level done ──────────────────────────────────────────────────────────
+    def celebrate(self):
+        """Every candy left pops, one after another, under a shower of confetti."""
+        self.phase, self.timer = "party", 0.0
+        self.selected = self.hint = None
+        self.party = [(x, y) for y in range(SIZE) for x in range(SIZE) if self.grid[y][x] is not None]
+        random.shuffle(self.party)
+        self.party_popped = 0
+        self.party_step = min(PARTY_POP, 1.2 / max(1, len(self.party)))
+        colors = COLORS + [WHITE, GOLD_TOP]
+        for _ in range(140):
+            self.confetti.append([random.uniform(0, W), random.uniform(-H * 0.6, -10 * U),
+                                  random.uniform(140, 260) * U, random.uniform(0, 2 * math.pi),
+                                  random.uniform(0, math.pi), random.uniform(-8, 8),
+                                  random.choice(colors)])
+
+    def update_party(self):
+        """Pops the next candies in the celebration; then shows the card."""
+        while self.party and self.party_popped * self.party_step <= self.timer:
+            x, y = self.party.pop()
+            kind, power = self.grid[y][x], self.special[y][x]
+            self.grid[y][x] = self.special[y][x] = None
+            self.vanish.append([kind, power, x, y, 0.0])
+            self.sparkle((x, y), color_of(kind), count=10, speed=1.4)
+            self.party_popped += 1
+        if not self.party and not self.vanish and self.timer > 0.4:
+            self.phase, self.timer = "won", 0.0
 
     def update(self, dt):
         self.time += dt
         self.timer += dt
-        if self.phase == "swap" and self.timer >= SWAP_TIME:
+        if self.phase == "party":
+            self.update_party()
+        elif self.phase == "won" and self.timer >= AUTO_NEXT:
+            self.next_level()
+        elif self.phase == "swap" and self.timer >= SWAP_TIME:
             self.finish_swap()
         elif self.phase == "pop" and self.timer >= POP_TIME:
             self.drop()
@@ -676,13 +1010,19 @@ class CandySwap:
                 p[2] -= 40 * U * dt
             p[3] += dt
         self.popups = [p for p in self.popups if p[3] < 0.9]
+        for v in self.vanish:
+            v[4] += dt
+        self.vanish = [v for v in self.vanish if v[4] < VANISH_TIME]
+        for c in self.confetti:
+            c[1] += c[2] * dt
+            c[3] += 3 * dt
+            c[0] += math.sin(c[3]) * 50 * U * dt
+            c[4] += c[5] * dt
+        self.confetti = [c for c in self.confetti if c[1] < H + 20 * U]
         if self.message:
             self.message = (self.message[0], self.message[1] - dt) if self.message[1] > dt else None
 
     # ── Drawing ─────────────────────────────────────────────────────────────
-    def center(self, cell):
-        return BOARD_X + (cell[0] + 0.5) * CELL, BOARD_Y + (cell[1] + 0.5) * CELL
-
     def cell_at(self, pos):
         """The cell under a mouse position, given in pixels."""
         x, y = int((pos[0] - BOARD_X) // CELL), int((pos[1] - BOARD_Y) // CELL)
@@ -772,7 +1112,7 @@ class CandySwap:
                 self.glow_slot(cell, TEXT, round(120 + 135 * pulse), 3)
         if self.selected:
             self.glow_slot(self.selected, WHITE, 230, 3)
-        if self.show_cursor and self.phase != "over" and self.cursor != self.selected:
+        if self.show_cursor and self.phase not in ("party", "won", "over") and self.cursor != self.selected:
             self.glow_slot(self.cursor, TEXT, 170, 2)
 
         moving = {}
@@ -808,6 +1148,11 @@ class CandySwap:
                     self.draw_candy(self.sprite(kind, power), (cx, cy), scale)
         self.screen.set_clip(None)
 
+        for kind, power, x, y, age in self.vanish:   # swell, then pop
+            t = age / VANISH_TIME
+            scale = 1 + 0.3 * t / 0.4 if t < 0.4 else 1.3 * (1 - (t - 0.4) / 0.6)
+            if scale > 0:
+                self.draw_candy(self.sprite(kind, power), self.center((x, y)), scale)
         self.draw_effects()
         for x, y, age, color in self.rings:
             t = age / 0.35
@@ -835,7 +1180,7 @@ class CandySwap:
         self.screen.blit(surface, surface.get_rect(**position))
 
     def draw_badge(self, center, label, value, color=WHITE):
-        rect = pygame.Rect(0, 0, round(150 * U), round(52 * U))
+        rect = pygame.Rect(0, 0, round(BADGE_W * U), round(52 * U))
         rect.center = center
         self.screen.blit(self.badge, self.badge.get_rect(center=rect.center))
         self.draw_text(label, self.label_font, TEXT_DIM, center=(rect.centerx, rect.top + 14 * U))
@@ -843,44 +1188,88 @@ class CandySwap:
 
     def draw_hud(self):
         self.screen.blit(self.title, self.title.get_rect(center=(W // 2, 50 * U)))
-        low = self.moves <= 5 and self.phase != "over"
-        self.draw_badge((W // 2 - 165 * U, 122 * U), "SCORE", self.score)
-        self.draw_badge((W // 2, 122 * U), "MOVES", self.moves, DANGER if low else WHITE)
-        self.draw_badge((W // 2 + 165 * U, 122 * U), "BEST", self.best)
+        low = self.moves <= 3 and self.phase not in ("party", "won", "over")
+        step = (BADGE_W + 10) * U
+        self.draw_badge((W // 2 - 1.5 * step, 122 * U), "LEVEL", self.level)
+        self.draw_badge((W // 2 - 0.5 * step, 122 * U), "TO POP", max(0, self.goal - self.removed))
+        self.draw_badge((W // 2 + 0.5 * step, 122 * U), "SCORE", self.score)
+        self.draw_badge((W // 2 + 1.5 * step, 122 * U), "MOVES", self.moves, DANGER if low else WHITE)
 
         self.draw_text("4 in a line = striped    2x2 = fish    L or T = bomb    5 in a line = colour bomb",
                        self.small_font, TEXT_DIM, center=(W // 2, H - 52 * U))
-        self.draw_text("Click or drag to swap    Arrows + Space    H hint    R new game    Esc quit",
+        self.draw_text("Click or drag to swap    Arrows + Space    H hint    R retry    N new board    Esc quit",
                        self.small_font, TEXT_DIM, center=(W // 2, H - 28 * U))
 
         center = (W // 2, BOARD_Y + BOARD // 2)
         if self.message:
             label = outlined(self.font, self.message[0], WHITE, WHITE, EDGE, 3)
             self.screen.blit(label, label.get_rect(center=center))
-        if self.phase == "over":
+        if self.phase in ("won", "over"):
+            won = self.phase == "won"
             veil = pygame.Surface((W, H), pygame.SRCALPHA)
             veil.fill((6, 6, 14, 130))
             self.screen.blit(veil, (0, 0))
             card = pygame.Rect(0, 0, round(380 * U), round(210 * U))
             card.center = center
             slate_panel(self.screen, card, 20)
-            heading = outlined(self.big_font, "Sweet!" if self.new_best else "Out of moves",
+            stuck = not won and self.moves > 0
+            heading = outlined(self.big_font, "Sweet!" if won else "Stuck!" if stuck else "Out of moves",
                                GOLD_TOP, GOLD_BOTTOM, EDGE, 4)
             self.screen.blit(heading, heading.get_rect(center=(center[0], card.top + 56 * U)))
-            line = f"Score {self.score}" + ("  -  new best!" if self.new_best else f"    Best {self.best}")
+            if won:
+                line = f"Level {self.level} done"
+                seconds = max(1, math.ceil(AUTO_NEXT - self.timer))
+                prompt = f"Next level in {seconds}...    click or Space to go now"
+            else:
+                short = self.goal - self.removed
+                line = f"{short} cand{'y' if short == 1 else 'ies'} short"
+                prompt = "Click or press R to try again    N for a new board"
             self.draw_text(line, self.font, WHITE, shadow=2, center=(center[0], card.top + 118 * U))
-            self.draw_text("Press R to play again", self.small_font, TEXT_DIM,
-                           center=(center[0], card.top + 166 * U))
+            self.draw_text(prompt, self.small_font, TEXT_DIM, center=(center[0], card.top + 166 * U))
+
+    def draw_confetti(self):
+        for x, y, _, _, spin, _, color in self.confetti:
+            w, h = 7 * U, 3.5 * U * (0.3 + 0.7 * abs(math.cos(spin * 1.7)))   # tumbling
+            c, s = math.cos(spin), math.sin(spin)
+            points = [(x + dx * c - dy * s, y + dx * s + dy * c)
+                      for dx, dy in ((-w, -h), (w, -h), (w, h), (-w, h))]
+            pygame.draw.polygon(self.screen, color, points)
 
     def draw(self):
         self.screen.blit(self.backdrop, (0, 0))
         self.draw_board()
         self.draw_hud()
+        if self.phase == "party":
+            pulse = 1 + 0.06 * math.sin(self.time * 9)
+            label = self.done_label
+            size = (round(label.get_width() * pulse), round(label.get_height() * pulse))
+            label = pygame.transform.smoothscale(label, size)
+            self.screen.blit(label, label.get_rect(center=(W // 2, BOARD_Y + BOARD // 2)))
+        self.draw_confetti()
         self.window.flip()
 
     # ── Input ───────────────────────────────────────────────────────────────
+    def find_hint(self):
+        """The level maker's own next swap while the board is still on its path,
+        otherwise any swap that does something."""
+        if not any(map(any, self.special)):
+            for before, move in self.solution:
+                if before == self.grid:
+                    return move
+        return find_move(self.grid, self.special)
+
+    def next_level(self):
+        self.level += 1
+        self.new_level()
+
     def click(self, cell):
-        if self.phase != "idle":
+        if self.phase in ("party", "won"):   # no need to wait for the celebration
+            self.next_level()
+            return
+        if self.phase == "over":
+            self.restart()
+            return
+        if self.phase != "idle" or self.grid[cell[1]][cell[0]] is None:
             return
         if self.selected and abs(self.selected[0] - cell[0]) + abs(self.selected[1] - cell[1]) == 1:
             self.try_swap(self.selected, cell)
@@ -891,10 +1280,12 @@ class CandySwap:
         if key == pygame.K_ESCAPE:
             return False
         if key == pygame.K_r:
-            self.new_game()
+            self.restart()
+        elif key == pygame.K_n:
+            self.new_level()
         elif key == pygame.K_h and self.phase == "idle":
-            self.hint = find_move(self.grid, self.special)
-        elif key in STEPS and self.phase != "over":
+            self.hint = self.find_hint()
+        elif key in STEPS and self.phase not in ("party", "won", "over"):
             dx, dy = STEPS[key]
             self.show_cursor = True
             x, y = self.cursor[0] + dx, self.cursor[1] + dy
@@ -917,7 +1308,9 @@ class CandySwap:
             pos = (event.pos[0] * U, event.pos[1] * U)  # screen points to pixels
         if event.type == pygame.MOUSEBUTTONDOWN and event.button == 1:
             cell = self.cell_at(pos)
-            if cell and self.phase == "idle":
+            if self.phase in ("party", "won", "over"):
+                self.click(cell)
+            elif cell and self.phase == "idle":
                 self.show_cursor = False
                 self.cursor = cell
                 self.click(cell)

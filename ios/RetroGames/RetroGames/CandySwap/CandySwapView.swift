@@ -35,11 +35,13 @@ struct CandySwapView: View {
                     OutlinedText(text: "CANDY SWAP", font: .custom("Georgia-Bold", size: 40),
                                  top: .goldTop, bottom: .goldBottom, thickness: 2)
                     Spacer(minLength: 8)
-                    HStack(spacing: 10) {
+                    HStack(spacing: 8) {
+                        Badge(label: "LEVEL", value: game.level)
+                        Badge(label: "TO POP", value: game.toPop)
                         Badge(label: "SCORE", value: game.score)
                         Badge(label: "MOVES", value: game.moves,
-                              color: game.moves <= 5 && game.phase != .over ? .danger : .white)
-                        Badge(label: "BEST", value: game.best)
+                              color: game.moves <= 3 && [.idle, .swap, .pop, .fall].contains(game.phase)
+                                  ? .danger : .white)
                     }
                     .frame(width: board + 28)
                     Spacer(minLength: 14)
@@ -54,16 +56,20 @@ struct CandySwapView: View {
                     Spacer(minLength: 10)
                     HStack(spacing: 12) {
                         Button("Hint") { game.showHint() }
-                        Button("New Game") { game.newGame() }
+                        Button("Retry") { game.restart() }
+                        Button("New Board") { game.newLevel() }
                     }
                     .buttonStyle(SlateButtonStyle())
                     Spacer(minLength: 4)
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .overlay {
-                    if game.phase == .over {
-                        GameOverCard(game: game)
+                    if game.phase == .won || game.phase == .over {
+                        LevelEndCard(game: game)
                     }
+                }
+                .overlay {
+                    CandyConfettiView(confetti: game.confetti, time: game.time)
                 }
             }
         }
@@ -159,28 +165,67 @@ struct SlateButtonStyle: ButtonStyle {
     }
 }
 
-struct GameOverCard: View {
+struct LevelEndCard: View {
     let game: CandyGame
 
     var body: some View {
+        let won = game.phase == .won
+        let short = game.toPop
         ZStack {
             Color(r: 6, g: 6, b: 14, a: 130).ignoresSafeArea()
             VStack(spacing: 16) {
-                OutlinedText(text: game.newBest ? "Sweet!" : "Out of moves",
+                OutlinedText(text: won ? "Sweet!" : game.moves > 0 ? "Stuck!" : "Out of moves",
                              font: .system(size: 40, weight: .heavy, design: .rounded),
                              top: .goldTop, bottom: .goldBottom, thickness: 3)
-                Text("Score \(game.score)" + (game.newBest ? "  –  new best!" : "    Best \(game.best)"))
+                Text(won ? "Level \(game.level) done" : "\(short) cand\(short == 1 ? "y" : "ies") short")
                     .font(.system(size: 20, weight: .bold, design: .rounded))
                     .foregroundStyle(.white)
                     .shadow(color: .black, radius: 0, x: 1.5, y: 1.5)
-                Button("Play Again") { game.newGame() }
+                if won {
+                    Text("Next level in \(max(1, Int(ceil(AUTO_NEXT - game.timer))))...")
+                        .font(.system(size: 14, weight: .medium, design: .rounded))
+                        .foregroundStyle(Color.textDim)
+                    Button("Next Level") { game.nextLevel() }
+                        .buttonStyle(SlateButtonStyle())
+                } else {
+                    HStack(spacing: 12) {
+                        Button("Try Again") { game.restart() }
+                        Button("New Board") { game.newLevel() }
+                    }
                     .buttonStyle(SlateButtonStyle())
+                }
             }
             .padding(.horizontal, 28)
             .padding(.vertical, 26)
             .background(SlatePanel(radius: 20))
             .padding(.horizontal, 24)
         }
+    }
+}
+
+/// Coloured paper tumbling down the whole screen when a level is done.
+struct CandyConfettiView: View {
+    let confetti: [Confetti]
+    let time: Double     // changes every frame, so the confetti redraws
+
+    var body: some View {
+        Canvas { [time] context, size in
+            _ = time
+            for c in confetti {
+                let x = c.x * size.width, y = c.y * size.height
+                let w = 3.5, h = 1.75 * (0.3 + 0.7 * abs(cos(c.spin * 1.7)))   // tumbling
+                let cs = cos(c.spin), sn = sin(c.spin)
+                var path = Path()
+                for (i, (dx, dy)) in [(-w, -h), (w, -h), (w, h), (-w, h)].enumerated() {
+                    let p = CGPoint(x: x + dx * cs - dy * sn, y: y + dx * sn + dy * cs)
+                    if i == 0 { path.move(to: p) } else { path.addLine(to: p) }
+                }
+                path.closeSubpath()
+                context.fill(path, with: .color(Color(c.color)))
+            }
+        }
+        .ignoresSafeArea()
+        .allowsHitTesting(false)
     }
 }
 
@@ -214,6 +259,14 @@ struct CandyBoardView: View {
                 }
                 .frame(width: side + 2 * margin, height: side + 2 * margin)
                 .allowsHitTesting(false)
+            }
+            .overlay {
+                if game.phase == .party {
+                    OutlinedText(text: "Level done!", font: .system(size: 44, weight: .heavy, design: .rounded),
+                                 top: .goldTop, bottom: .goldBottom, thickness: 3)
+                        .scaleEffect(1 + 0.06 * sin(game.time * 9))
+                        .allowsHitTesting(false)
+                }
             }
             .overlay {
                 if let message = game.message {
@@ -302,6 +355,15 @@ struct BoardPainter {
             }
             if scale > 0 {
                 drawCandy(sprites.image(kind: kind, power: power), at: point(c), scale: scale, in: candies)
+            }
+        }
+
+        // Candies swelling and popping when the level is done
+        for v in game.vanish {
+            let t = v.age / VANISH_TIME
+            let scale = t < 0.4 ? 1 + 0.3 * t / 0.4 : 1.3 * (1 - (t - 0.4) / 0.6)
+            if scale > 0 {
+                drawCandy(sprites.image(kind: v.kind, power: v.power), at: point(center(v.cell)), scale: scale)
             }
         }
 

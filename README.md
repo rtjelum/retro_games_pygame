@@ -36,7 +36,8 @@ own phone, pick your Apple ID under *Signing & Capabilities* first.
 
 - **2048** — swipe to slide the tiles
 - **Candy Swap** — tap a candy and then a neighbour, or swipe a candy onto a
-  neighbour; Hint and New Game buttons
+  neighbour; the same levels as the desktop game, with Hint, Retry and New
+  Board buttons, and it remembers which level you're on
 - **Car Park** — drag the vehicles; Easy / Medium / Hard, Undo, Hint, Restart
   and New buttons
 - **Snake Escape** — drag to turn the cube, pinch to zoom in, tap a snake to
@@ -57,9 +58,24 @@ Slide the tiles and merge matching numbers to reach 2048.
 
 <img src="screenshots/candy_swap.png" width="320" alt="Candy Swap">
 
-Swap neighbouring candies to line up three or more of a kind. Matches pop, the
-candies above fall into the gaps, and chain reactions score a growing combo
-bonus. Get the best score you can in 30 moves.
+Swap neighbouring candies to line up three or more of a kind. Matches pop and
+the candies above fall into the gaps. New candies only drop in to refill a row
+or a column once it is completely empty. The board starts full, and the goal is to pop a
+number of candies: 30 on level 1, six more each level. Once you reach it, the
+candies left on the board all pop in a shower of confetti, and the next level
+starts by itself 2 seconds later (or click to go straight on).
+
+Every level is a freshly generated puzzle that is known to be clearable. It is
+made by working backwards from an empty board: the last move is a colour bomb
+swapped into its colour (so every board starts with one colour bomb), and
+before that the level maker adds three matching candies at a time (sometimes
+two sets of three) and swaps two of them to hide the match, until all 64 cells
+are full. For the moves, the computer plays the board five times, always taking
+the swap that pops the most candies; you get the middle number of moves it
+needed to reach the goal, plus 2 spare, and never fewer than 10. If no swap works,
+the candies left are shuffled; if they can't make a match at all (say two hearts
+and a star), a few new candies drop in, just enough to bring every colour up to
+a multiple of three, so the board can still be cleared.
 
 Bigger matches make special candies:
 
@@ -75,8 +91,9 @@ random spot, and two colour bombs clear the whole board.
 
 - **Click** a candy and then a neighbour, or **drag** it onto one — swap
 - **Arrow keys** move the cursor, **Space** picks up a candy, then an **arrow** swaps it
-- **H** — hint
-- **R** — new game
+- **H** — hint (the level maker's own next move, while you're still on its path)
+- **R** — retry the level
+- **N** — new board
 - **Esc** — quit
 
 ### Car Park
